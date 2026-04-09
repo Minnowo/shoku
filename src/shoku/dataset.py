@@ -1,25 +1,22 @@
 """
 dataset.py
 
-ShokuDataset — extends YOLODataset to load per-box weight (grams) from the
-6th column of YOLO label files and carry it through the full augmentation
-pipeline into batch["weights"] for v8WeightDetectionLoss.
+ShokuDataset — extends YOLODataset to load per-box gram weights from the 6th
+column of YOLO label files and feed them into batch["weights"] for
+v8WeightDetectionLoss.
+
+Strategy: pack the weight as a 2nd column in `cls` so it automatically
+survives every transform that filters labels (RandomPerspective, Mosaic
+zero-area removal, etc.) without any per-transform overrides.  The collate_fn
+unpacks them back into separate tensors before the batch hits the loss.
+
+    get_labels   → cls shape (n, 2): col 0 = class_id, col 1 = weight_g
+    all transforms operate on cls normally (filtering rows is automatic)
+    Format       → cls becomes (n, 2) tensor  [or (0, 1) for empty images]
+    collate_fn   → splits cls back into (total_n, 1) + weights (total_n,)
 
 ShokuTrainer — extends DetectionTrainer to use ShokuDataset and
 WeightDetectionModel.
-
-The weight column flows through three augmentation transforms that combine
-boxes from multiple images:
-
-  WeightMosaic  — replaces Mosaic;  concatenates weights and applies the same
-                  zero-area-box filter as Mosaic._cat_labels
-  WeightMixUp   — replaces MixUp;   concatenates weights from both images
-  WeightCutMix  — replaces CutMix;  weights for the cut-in region are -1
-                  (sentinel) because the exact boxes selected are internal to
-                  CutMix.  Default CutMix p=0, so this path is rarely taken.
-
--1.0 is the sentinel for "no weight data available". The loss function filters
-these out before computing the Huber loss.
 """
 
 import numpy as np
@@ -27,130 +24,25 @@ import torch
 from pathlib import Path
 
 from .ultralytics.data.dataset import YOLODataset
-from .ultralytics.data.augment import Compose, CutMix, LetterBox, MixUp, Mosaic
 from .ultralytics.models.yolo.detect.train import DetectionTrainer
 from .ultralytics.nn.tasks import WeightDetectionModel
 from .ultralytics.utils import RANK, colorstr
-from .ultralytics.utils.instance import Instances
 from .ultralytics.utils.torch_utils import unwrap_model
 
 
-# ---------------------------------------------------------------------------
-# Weight-aware augmentation replacements
-# ---------------------------------------------------------------------------
-
-class WeightMosaic(Mosaic):
-    """Mosaic augmentation that also concatenates per-box gram weights."""
-
-    def _cat_labels(self, mosaic_labels: list[dict]) -> dict:
-        if not mosaic_labels:
-            return {}
-        cls = []
-        instances = []
-        weights_list = []
-        imgsz = self.imgsz * 2
-        for lb in mosaic_labels:
-            cls.append(lb["cls"])
-            instances.append(lb["instances"])
-            n = len(lb["cls"])
-            weights_list.append(lb.get("weights", np.full(n, -1.0, dtype=np.float32)))
-        final_labels = {
-            "im_file":       mosaic_labels[0]["im_file"],
-            "ori_shape":     mosaic_labels[0]["ori_shape"],
-            "resized_shape": (imgsz, imgsz),
-            "cls":           np.concatenate(cls, 0),
-            "instances":     Instances.concatenate(instances, axis=0),
-            "mosaic_border": self.border,
-        }
-        final_labels["instances"].clip(imgsz, imgsz)
-        good = final_labels["instances"].remove_zero_area_boxes()
-        final_labels["cls"]     = final_labels["cls"][good]
-        final_labels["weights"] = np.concatenate(weights_list, 0)[good]
-        if "texts" in mosaic_labels[0]:
-            final_labels["texts"] = mosaic_labels[0]["texts"]
-        return final_labels
-
-
-class WeightMixUp(MixUp):
-    """MixUp augmentation that also concatenates per-box gram weights."""
-
-    def _mix_transform(self, labels: dict) -> dict:
-        labels2 = labels["mix_labels"][0]
-        w1 = labels.get("weights",  np.full(len(labels["cls"]),  -1.0, dtype=np.float32))
-        w2 = labels2.get("weights", np.full(len(labels2["cls"]), -1.0, dtype=np.float32))
-        labels = super()._mix_transform(labels)
-        labels["weights"] = np.concatenate([w1, w2], 0)
-        return labels
-
-
-class WeightCutMix(CutMix):
-    """CutMix augmentation that carries weights; cut-in boxes get sentinel -1."""
-
-    def _mix_transform(self, labels: dict) -> dict:
-        n_before = len(labels["cls"])
-        w1 = labels.get("weights", np.full(n_before, -1.0, dtype=np.float32))
-        labels = super()._mix_transform(labels)
-        n_added = len(labels["cls"]) - n_before
-        if n_added > 0:
-            labels["weights"] = np.concatenate(
-                [w1, np.full(n_added, -1.0, dtype=np.float32)], 0
-            )
-        else:
-            labels["weights"] = w1
-        return labels
-
-
-# ---------------------------------------------------------------------------
-# Transform tree patcher
-# ---------------------------------------------------------------------------
-
-def _patch_weight_augmentations(transforms: Compose, dataset: "ShokuDataset") -> Compose:
-    """Recursively replace Mosaic / MixUp / CutMix with weight-aware variants."""
-    for i, t in enumerate(transforms.transforms):
-        if isinstance(t, Compose):
-            _patch_weight_augmentations(t, dataset)
-        elif isinstance(t, Mosaic):
-            transforms.transforms[i] = WeightMosaic(
-                dataset, imgsz=t.imgsz, p=t.p, n=t.n
-            )
-        elif isinstance(t, MixUp):
-            pre = t.pre_transform
-            if isinstance(pre, Compose):
-                _patch_weight_augmentations(pre, dataset)
-            transforms.transforms[i] = WeightMixUp(dataset, pre_transform=pre, p=t.p)
-        elif isinstance(t, CutMix):
-            pre = t.pre_transform
-            if isinstance(pre, Compose):
-                _patch_weight_augmentations(pre, dataset)
-            transforms.transforms[i] = WeightCutMix(
-                dataset, pre_transform=pre, p=t.p,
-                beta=t.beta, num_areas=t.num_areas,
-            )
-        elif hasattr(t, "pre_transform") and isinstance(t.pre_transform, Compose):
-            # e.g. CopyPaste with a nested pre_transform Compose
-            _patch_weight_augmentations(t.pre_transform, dataset)
-    return transforms
-
-
-# ---------------------------------------------------------------------------
-# Dataset
-# ---------------------------------------------------------------------------
-
 class ShokuDataset(YOLODataset):
     """
-    YOLODataset extended to load gram weights from the 6th label column.
+    YOLODataset that reads gram weights from the 6th label column.
 
-    Each label file has lines:  class_id cx cy w h weight_g
-    weight_g is read here and attached as lb["weights"] (float32, shape (n,)).
-    -1.0 means the 6th column was absent for that box.
+    Weights are packed as column 1 of `cls` so every existing transform
+    (mosaic, perspective, flip, mixup …) propagates and filters them
+    automatically.  The collate_fn splits them apart before the batch is
+    passed to the loss.
 
-    The weights array is carried through augmentation (mosaic, mixup, cutmix)
-    by the Weight* transform wrappers and eventually lands in
-    batch["weights"] as a flat float32 tensor aligned with batch["cls"].
+    -1.0 is the sentinel for "no weight data"; the loss filters these out.
     """
 
     def get_labels(self) -> list[dict]:
-        """Load labels + attach per-box gram weights from the 6th column."""
         labels = super().get_labels()
         for lb in labels:
             im_path = Path(lb["im_file"])
@@ -165,52 +57,38 @@ class ShokuDataset(YOLODataset):
                     parts = line.strip().split()
                     if len(parts) >= 6:
                         weights[i] = float(parts[5])
-            lb["weights"] = weights
+            # Pack weight into cls: (n, 1) → (n, 2)
+            lb["cls"] = np.concatenate([lb["cls"], weights.reshape(-1, 1)], axis=1)
         return labels
-
-    def build_transforms(self, hyp=None):
-        """Build transforms, replacing Mosaic/MixUp/CutMix with weight-aware versions."""
-        transforms = super().build_transforms(hyp)
-        if self.augment:
-            _patch_weight_augmentations(transforms, self)
-        return transforms
 
     @staticmethod
     def collate_fn(batch: list[dict]) -> dict:
-        """Collate a batch, converting per-sample weight arrays into a flat tensor."""
+        # Format writes torch.zeros(0, 1) for background images (no labels).
+        # All other images have cls shape (n, 2). Normalise to (0, 2) so
+        # torch.cat succeeds across the batch.
+        for b in batch:
+            c = b.get("cls")
+            if isinstance(c, torch.Tensor) and c.ndim == 2 and c.shape[1] == 1:
+                b["cls"] = c[:, :0].new_zeros(0, 2)  # (0, 2)
+
         new_batch = YOLODataset.collate_fn(batch)
-        if "weights" in new_batch:
-            # After base collate_fn, "weights" is a tuple of numpy arrays (one per sample)
-            ws = new_batch["weights"]
-            new_batch["weights"] = torch.cat(
-                [torch.from_numpy(w) if isinstance(w, np.ndarray) else w for w in ws], 0
-            )
+
+        # Unpack: cls is (total_n, 2) → class IDs + weights
+        cls_ww = new_batch["cls"]                      # (total_n, 2)
+        new_batch["cls"]     = cls_ww[:, :1]           # (total_n, 1)  class IDs
+        new_batch["weights"] = cls_ww[:, 1].float()    # (total_n,)    grams
         return new_batch
 
 
-# ---------------------------------------------------------------------------
-# Trainer
-# ---------------------------------------------------------------------------
-
 class ShokuTrainer(DetectionTrainer):
     """
-    DetectionTrainer subclass that wires ShokuDataset and WeightDetectionModel.
+    DetectionTrainer that uses ShokuDataset and WeightDetectionModel.
 
-    Usage:
-        trainer = ShokuTrainer(overrides={
-            "model": "src/shoku/ultralytics/cfg/models/shoku/shoku.yaml",
-            "data":  "data/yolo_dataset/data.yaml",
-            "epochs": 100,
-            "batch": 16,
-            "imgsz": 640,
-            "device": "0",       # GPU index, or "cpu"
-            "weight_loss": 1.0,  # gain for the Huber weight term
-        })
-        trainer.train()
+    Usage (via main.py):
+        python src/shoku/main.py train --epochs 100 --batch 16 --device 0
     """
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
-        """Return a ShokuDataset for the given image path and mode."""
         gs = max(int(unwrap_model(self.model).stride.max()), 32)
         return ShokuDataset(
             img_path=img_path,
@@ -231,7 +109,6 @@ class ShokuTrainer(DetectionTrainer):
         )
 
     def get_model(self, cfg: str | None = None, weights: str | None = None, verbose: bool = True):
-        """Return a WeightDetectionModel (YOLO26 backbone + weight head)."""
         model = WeightDetectionModel(
             cfg, nc=self.data["nc"], verbose=verbose and RANK == -1
         )

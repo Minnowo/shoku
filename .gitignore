@@ -1,4 +1,6 @@
 
+/data/
+
 # ignore ultralytics model files
 *.pt
 

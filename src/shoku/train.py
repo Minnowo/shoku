@@ -89,13 +89,7 @@ def train(
     if resume:
         overrides["resume"] = resume
 
-    # weight_loss is a Shoku-specific hyperparameter unknown to Ultralytics'
-    # config validator. Pop it before construction and inject it afterward;
-    # set_model_attributes() copies trainer.args onto model.args, so the loss
-    # function will find it via getattr(model.args, "weight_loss", 1.0).
-    weight_loss = overrides.pop("weight_loss", 1.0)
     trainer = ShokuTrainer(overrides=overrides)
-    trainer.args.weight_loss = weight_loss
 
     if pretrained and not resume:
         trainer.args.pretrained = pretrained
