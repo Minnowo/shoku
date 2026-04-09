@@ -514,9 +514,11 @@ class v8WeightDetectionLoss(v8DetectionLoss):
             idx = target_gt_idx.clamp(0, max_labels - 1)
             gt_weights = gt_w_img.gather(1, idx)  # (batch, num_anchors)
 
-            # Huber loss only on foreground anchors; delta=50g balances small/large portions
-            loss[3] = F.huber_loss(pred_weights[fg_mask], gt_weights[fg_mask], delta=50.0)
-            loss[3] *= self.weight_gain
+            # Huber loss only on foreground anchors with valid (non-sentinel) GT weights
+            valid_fg = fg_mask & (gt_weights >= 0)
+            if valid_fg.sum():
+                loss[3] = F.huber_loss(pred_weights[valid_fg], gt_weights[valid_fg], delta=50.0)
+                loss[3] *= self.weight_gain
         else:
             # Keep weight branch in the computation graph to avoid DDP unused-parameter errors
             loss[3] = (preds["weights"] * 0.0).sum()

@@ -222,6 +222,9 @@ def verify_image_label(args: tuple) -> list:
                     segments = [np.array(x[1:], dtype=np.float32).reshape(-1, 2) for x in lb]  # (cls, xy1...)
                     lb = np.concatenate((classes.reshape(-1, 1), segments2boxes(segments)), 1)  # (cls, xywh)
                 lb = np.array(lb, dtype=np.float32)
+                # Strip optional 6th column (weight_g in Shoku format); read separately by ShokuDataset
+                if not keypoint and lb.ndim == 2 and lb.shape[1] == 6:
+                    lb = lb[:, :5]
             if nl := len(lb):
                 if keypoint:
                     assert lb.shape[1] == (5 + nkpt * ndim), f"labels require {(5 + nkpt * ndim)} columns each"
