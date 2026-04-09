@@ -50,7 +50,13 @@ class ShokuDataset(YOLODataset):
         for lb in labels:
             im_path = Path(lb["im_file"])
             # YOLO convention: .../images/split/foo.jpg → .../labels/split/foo.txt
-            lf = Path(str(im_path).replace("/images/", "/labels/")).with_suffix(".txt")
+            # Use Path.parts for cross-platform compatibility (Windows backslash safe)
+            parts_list = list(im_path.parts)
+            for i, part in enumerate(parts_list):
+                if part == "images":
+                    parts_list[i] = "labels"
+                    break
+            lf = Path(*parts_list).with_suffix(".txt")
             n = len(lb["cls"])
             weights = np.full(n, -1.0, dtype=np.float32)
             if lf.exists():
@@ -59,7 +65,7 @@ class ShokuDataset(YOLODataset):
                         break
                     parts = line.strip().split()
                     if len(parts) >= 6:
-                        weights[i] = float(parts[5])
+                        weights[i] = float(parts[5]) / 1000.0  # grams → kg
             # Pack weight into cls: (n, 1) → (n, 2)
             lb["cls"] = np.concatenate([lb["cls"], weights.reshape(-1, 1)], axis=1)
         return labels
@@ -79,7 +85,7 @@ class ShokuDataset(YOLODataset):
         # Unpack: cls is (total_n, 2) → class IDs + weights
         cls_ww = new_batch["cls"]                      # (total_n, 2)
         new_batch["cls"]     = cls_ww[:, :1]           # (total_n, 1)  class IDs
-        new_batch["weights"] = cls_ww[:, 1].float()    # (total_n,)    grams
+        new_batch["weights"] = cls_ww[:, 1].float()    # (total_n,)    kg
         return new_batch
 
 
@@ -90,7 +96,7 @@ class ShokuValidator(DetectionValidator):
 
     For each image, predicted boxes are IoU-matched to GT boxes (threshold 0.5).
     The mean absolute error between matched predicted weights and GT weights is
-    accumulated and reported as metrics/weight_mae(g) in results.csv.
+    accumulated and reported as metrics/weight_mae(kg) in results.csv.
     """
 
     def __init__(self, *args, **kwargs):
@@ -139,7 +145,7 @@ class ShokuValidator(DetectionValidator):
 
     def get_stats(self):
         stats = super().get_stats()
-        stats["metrics/weight_mae(g)"] = (
+        stats["metrics/weight_mae(kg)"] = (
             sum(self.weight_errors) / len(self.weight_errors) if self.weight_errors else 0.0
         )
         self.weight_errors.clear()

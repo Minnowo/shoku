@@ -229,12 +229,12 @@ def run_infer(
     boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, orig_h)
 
     # Print results
-    print(f"{'#':<4} {'class':<16} {'conf':>6} {'weight_g':>10}  box (x1 y1 x2 y2)")
+    print(f"{'#':<4} {'class':<16} {'conf':>6} {'weight_kg':>10}  box (x1 y1 x2 y2)")
     print("-" * 70)
     for i, (box, conf, cls_id, wg) in enumerate(zip(boxes, confs, cls_ids, weights)):
         name = _CLASS_NAMES[cls_id] if cls_id < len(_CLASS_NAMES) else str(cls_id)
         x1, y1, x2, y2 = box.round().astype(int)
-        print(f"{i:<4} {name:<16} {conf:>6.3f} {wg:>9.1f}g  [{x1} {y1} {x2} {y2}]")
+        print(f"{i:<4} {name:<16} {conf:>6.3f} {wg:>9.3f}kg  [{x1} {y1} {x2} {y2}]")
 
     # Optionally save annotated image
     if save:
@@ -243,7 +243,7 @@ def run_infer(
             x1, y1, x2, y2 = box.round().astype(int)
             name = _CLASS_NAMES[cls_id] if cls_id < len(_CLASS_NAMES) else str(cls_id)
             cv2.rectangle(ann, (x1, y1), (x2, y2), (0, 200, 0), 2)
-            label = f"{name} {conf:.2f} {wg:.0f}g"
+            label = f"{name} {conf:.2f} {wg:.3f}kg"
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
             cv2.rectangle(ann, (x1, y1 - th - 6), (x1 + tw + 2, y1), (0, 200, 0), -1)
             cv2.putText(ann, label, (x1 + 1, y1 - 4),

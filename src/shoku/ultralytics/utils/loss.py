@@ -517,7 +517,7 @@ class v8WeightDetectionLoss(v8DetectionLoss):
             # Huber loss only on foreground anchors with valid (non-sentinel) GT weights
             valid_fg = fg_mask & (gt_weights >= 0)
             if valid_fg.sum():
-                loss[3] = F.huber_loss(pred_weights[valid_fg], gt_weights[valid_fg], delta=50.0)
+                loss[3] = F.huber_loss(pred_weights[valid_fg], gt_weights[valid_fg], delta=0.05)
                 loss[3] *= self.weight_gain
         else:
             # Keep weight branch in the computation graph to avoid DDP unused-parameter errors
