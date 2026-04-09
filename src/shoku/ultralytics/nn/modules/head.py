@@ -20,7 +20,18 @@ from .conv import Conv, DWConv
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init
 
-__all__ = "OBB", "Classify", "Detect", "Pose", "RTDETRDecoder", "Segment", "YOLOEDetect", "YOLOESegment", "v10Detect"
+__all__ = (
+    "OBB",
+    "Classify",
+    "Detect",
+    "Pose",
+    "RTDETRDecoder",
+    "Segment",
+    "WeightDetect",
+    "YOLOEDetect",
+    "YOLOESegment",
+    "v10Detect",
+)
 
 
 class Detect(nn.Module):
@@ -249,6 +260,83 @@ class Detect(nn.Module):
     def fuse(self) -> None:
         """Remove the one2many head for inference optimization."""
         self.cv2 = self.cv3 = None
+
+
+class WeightDetect(Detect):
+    """YOLO detection head extended with a per-anchor weight (grams) regression branch.
+
+    Adds a lightweight convolutional branch (cv_weight) that predicts a scalar weight in
+    grams for every anchor alongside the standard box and class predictions.  During
+    training the weight predictions are included in the returned dict under the key
+    ``"weights"`` so that the loss function can supervise them.  During inference the
+    predicted weights (passed through softplus so they are strictly positive) are
+    appended to the output tensor after the class scores.
+
+    Output tensor layout during inference (per anchor):
+        [x1, y1, x2, y2,  cls_0, …, cls_nc-1,  weight_grams]
+
+    Attributes:
+        cv_weight (nn.ModuleList): Per-level conv branch that outputs 1 channel (weight).
+    """
+
+    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = ()):
+        """Initialise WeightDetect.
+
+        Args:
+            nc (int): Number of object classes.
+            reg_max (int): DFL channels.
+            end2end (bool): End-to-end NMS-free mode.
+            ch (tuple): Input channel counts from the FPN levels.
+        """
+        super().__init__(nc=nc, reg_max=reg_max, end2end=end2end, ch=ch)
+        c_w = max(16, ch[0] // 4)  # intermediate channels for weight branch
+        self.cv_weight = nn.ModuleList(
+            nn.Sequential(Conv(x, c_w, 3), Conv(c_w, c_w, 3), nn.Conv2d(c_w, 1, 1)) for x in ch
+        )
+
+    def forward_head(
+        self, x: list[torch.Tensor], box_head: torch.nn.Module = None, cls_head: torch.nn.Module = None
+    ) -> dict[str, torch.Tensor]:
+        """Forward pass: extend base detection dict with per-anchor weight predictions."""
+        result = super().forward_head(x, box_head, cls_head)
+        if result:
+            bs = x[0].shape[0]
+            result["weights"] = torch.cat(
+                [self.cv_weight[i](x[i]).view(bs, 1, -1) for i in range(self.nl)], dim=-1
+            )  # (batch, 1, num_anchors)
+        return result
+
+    def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Append softplus(weight) to the decoded detection tensor."""
+        y = super()._inference(x)  # (batch, 4+nc, num_anchors)
+        w = F.softplus(x["weights"])  # (batch, 1, num_anchors) — strictly positive
+        return torch.cat((y, w), dim=1)  # (batch, 5+nc, num_anchors)
+
+    def postprocess(self, preds: torch.Tensor) -> torch.Tensor:
+        """Post-process end2end predictions, preserving the weight channel.
+
+        The base ``Detect.postprocess`` calls ``preds.split([4, self.nc], dim=-1)``
+        which fails when there is an extra weight channel.  This override splits
+        boxes / class-scores / weight explicitly, selects the top-k detections,
+        then reassembles them.
+
+        Args:
+            preds (torch.Tensor): Shape ``(batch, num_anchors, 4 + nc + 1)`` —
+                the transposed output of ``_inference`` before top-k selection.
+
+        Returns:
+            (torch.Tensor): Shape ``(batch, max_det, 7)`` with columns
+                ``[x1, y1, x2, y2, cls_score, cls_id, weight_g]``.
+        """
+        boxes   = preds[..., :4]                    # (batch, anchors, 4)
+        scores  = preds[..., 4 : 4 + self.nc]       # (batch, anchors, nc)
+        weights = preds[..., 4 + self.nc :]          # (batch, anchors, 1)
+
+        scores, conf, idx = self.get_topk_index(scores, self.max_det)
+        boxes   = boxes.gather(dim=1, index=idx.repeat(1, 1, 4))
+        weights = weights.gather(dim=1, index=idx)   # (batch, max_det, 1)
+        return torch.cat([boxes, scores, conf, weights], dim=-1)
+        # (batch, max_det, 7): [x1, y1, x2, y2, cls_score, cls_id, weight_g]
 
 
 class Segment(Detect):

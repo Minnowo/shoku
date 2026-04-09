@@ -67,6 +67,7 @@ from ultralytics.nn.modules import (
     Segment,
     Segment26,
     TorchVision,
+    WeightDetect,
     WorldDetect,
     YOLOEDetect,
     YOLOESegment,
@@ -83,6 +84,7 @@ from ultralytics.utils.loss import (
     v8OBBLoss,
     v8PoseLoss,
     v8SegmentationLoss,
+    v8WeightDetectionLoss,
 )
 from ultralytics.utils.ops import make_divisible
 from ultralytics.utils.patches import torch_load
@@ -512,6 +514,25 @@ class DetectionModel(BaseModel):
     def init_criterion(self):
         """Initialize the loss criterion for the DetectionModel."""
         return E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
+
+
+class WeightDetectionModel(DetectionModel):
+    """DetectionModel extended with per-detection food-weight prediction.
+
+    Uses ``WeightDetect`` as the head (see ``cfg/models/shoku/shoku.yaml``) and
+    ``v8WeightDetectionLoss`` as the loss function.  For YOLO26's default end2end mode
+    the loss is wrapped in ``E2ELoss`` so both the one-to-many (training) and one-to-one
+    (inference) heads are supervised, matching the standard YOLO26 training setup.
+
+    The batch dict is expected to carry a ``"weights"`` field (shape: num_labels) with the
+    gram weight for each labelled food item, indexed in the same order as ``batch["cls"]``.
+    """
+
+    def init_criterion(self):
+        """Return E2ELoss(v8WeightDetectionLoss) for end2end mode, else v8WeightDetectionLoss."""
+        if getattr(self, "end2end", False):
+            return E2ELoss(self, loss_fn=v8WeightDetectionLoss)
+        return v8WeightDetectionLoss(self)
 
 
 class OBBModel(DetectionModel):
@@ -1681,6 +1702,7 @@ def parse_model(d, ch, verbose=True):
         elif m in frozenset(
             {
                 Detect,
+                WeightDetect,
                 WorldDetect,
                 YOLOEDetect,
                 Segment,
@@ -1696,7 +1718,7 @@ def parse_model(d, ch, verbose=True):
             args.extend([reg_max, end2end, [ch[x] for x in f]])
             if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
                 args[2] = make_divisible(min(args[2], max_channels) * width, 8)
-            if m in {Detect, YOLOEDetect, Segment, Segment26, YOLOESegment, YOLOESegment26, Pose, Pose26, OBB, OBB26}:
+            if m in {Detect, WeightDetect, YOLOEDetect, Segment, Segment26, YOLOESegment, YOLOESegment26, Pose, Pose26, OBB, OBB26}:
                 m.legacy = legacy
         elif m is v10Detect:
             args.append([ch[x] for x in f])

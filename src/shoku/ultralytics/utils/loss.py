@@ -469,6 +469,61 @@ class v8DetectionLoss:
         return loss * batch_size, loss_detach
 
 
+class v8WeightDetectionLoss(v8DetectionLoss):
+    """Detection loss extended with a per-anchor weight regression term (Huber loss).
+
+    Expects the batch dict to contain a ``"weights"`` tensor of shape (num_labels,) with
+    the ground-truth weight in grams for each label (aligned with ``batch["cls"]`` /
+    ``batch["bboxes"]``).  If ``"weights"`` is absent the regression term is skipped
+    (useful when mixing annotated and unannotated batches).
+
+    Loss vector indices: [box, cls, dfl, weight]
+    """
+
+    def __init__(self, model, tal_topk: int = 10, tal_topk2: int | None = None):
+        """Initialise and read the weight loss gain from model hyperparameters."""
+        super().__init__(model, tal_topk, tal_topk2)
+        # Allow tuning via `hyp.weight_loss`; default to 1.0 if not set
+        self.weight_gain = float(getattr(model.args, "weight_loss", 1.0))
+
+    def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute box/cls/dfl detection loss plus Huber weight regression loss."""
+        batch_size = preds["boxes"].shape[0]
+        (fg_mask, target_gt_idx, *_), det_loss, _ = self.get_assigned_targets_and_loss(preds, batch)
+
+        loss = torch.zeros(4, device=self.device)  # box, cls, dfl, weight
+        loss[:3] = det_loss
+
+        if fg_mask.sum() and "weights" in batch:
+            # pred_weights: (batch, 1, num_anchors) → (batch, num_anchors), strictly positive
+            pred_weights = F.softplus(preds["weights"].squeeze(1))
+
+            # Build a (batch, max_labels) tensor of GT weights, then index with target_gt_idx
+            gt_weights_flat = batch["weights"].to(self.device)  # (num_labels,)
+            batch_idx = batch["batch_idx"].long()
+            _, counts = batch_idx.unique(return_counts=True)
+            max_labels = int(counts.max().item())
+
+            gt_w_img = torch.zeros(batch_size, max_labels, device=self.device)
+            offsets = torch.zeros(batch_size + 1, dtype=torch.long, device=self.device)
+            offsets.scatter_add_(0, batch_idx + 1, torch.ones_like(batch_idx))
+            offsets = offsets.cumsum(0)
+            within_idx = torch.arange(len(batch_idx), device=self.device) - offsets[batch_idx]
+            gt_w_img[batch_idx, within_idx] = gt_weights_flat
+
+            idx = target_gt_idx.clamp(0, max_labels - 1)
+            gt_weights = gt_w_img.gather(1, idx)  # (batch, num_anchors)
+
+            # Huber loss only on foreground anchors; delta=50g balances small/large portions
+            loss[3] = F.huber_loss(pred_weights[fg_mask], gt_weights[fg_mask], delta=50.0)
+            loss[3] *= self.weight_gain
+        else:
+            # Keep weight branch in the computation graph to avoid DDP unused-parameter errors
+            loss[3] = (preds["weights"] * 0.0).sum()
+
+        return loss * batch_size, loss.detach()
+
+
 class v8SegmentationLoss(v8DetectionLoss):
     """Criterion class for computing training losses for YOLOv8 segmentation."""
 
