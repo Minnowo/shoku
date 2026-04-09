@@ -21,12 +21,15 @@ WeightDetectionModel.
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from pathlib import Path
 
 from .ultralytics.data.dataset import YOLODataset
+from .ultralytics.models.yolo.detect import DetectionValidator
 from .ultralytics.models.yolo.detect.train import DetectionTrainer
 from .ultralytics.nn.tasks import WeightDetectionModel
 from .ultralytics.utils import RANK, colorstr
+from .ultralytics.utils.metrics import box_iou
 from .ultralytics.utils.torch_utils import unwrap_model
 
 
@@ -80,6 +83,69 @@ class ShokuDataset(YOLODataset):
         return new_batch
 
 
+
+class ShokuValidator(DetectionValidator):
+    """
+    DetectionValidator extended to track weight prediction MAE on the val set.
+
+    For each image, predicted boxes are IoU-matched to GT boxes (threshold 0.5).
+    The mean absolute error between matched predicted weights and GT weights is
+    accumulated and reported as metrics/weight_mae(g) in results.csv.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weight_errors: list[float] = []
+
+    def update_metrics(self, preds, batch):
+        super().update_metrics(preds, batch)
+
+        if "weights" not in batch:
+            return
+
+        batch_idx = batch["batch_idx"].long()
+        gt_weights_flat = batch["weights"]  # (total_labels,)
+
+        for si, pred in enumerate(preds):
+            if pred["extra"].shape[0] == 0:
+                continue
+
+            # GT weights for this image, filter sentinel -1
+            idx = batch_idx == si
+            gt_w = gt_weights_flat[idx]       # (M,)
+            valid = gt_w >= 0
+            if not valid.any():
+                continue
+
+            pbatch = self._prepare_batch(si, batch)
+            gt_boxes = pbatch["bboxes"]       # (M, 4) xyxy in letterboxed imgsz space
+            pred_boxes = pred["bboxes"]       # (N, 4)
+            if gt_boxes.shape[0] == 0:
+                continue
+
+            # IoU-match each GT box to its best prediction
+            iou = box_iou(gt_boxes, pred_boxes)   # (M, N)
+            best_iou, best_idx = iou.max(dim=1)   # (M,)
+            matched = (best_iou >= 0.5) & valid
+
+            if not matched.any():
+                continue
+
+            pred_w = F.softplus(pred["extra"][:, 0])          # (N,) → strictly positive
+            matched_pred_w = pred_w[best_idx[matched]]
+            matched_gt_w   = gt_w[matched].float().to(pred_w.device)
+
+            self.weight_errors.append((matched_pred_w - matched_gt_w).abs().mean().item())
+
+    def get_stats(self):
+        stats = super().get_stats()
+        stats["metrics/weight_mae(g)"] = (
+            sum(self.weight_errors) / len(self.weight_errors) if self.weight_errors else 0.0
+        )
+        self.weight_errors.clear()
+        return stats
+
+
 class ShokuTrainer(DetectionTrainer):
     """
     DetectionTrainer that uses ShokuDataset and WeightDetectionModel.
@@ -87,6 +153,11 @@ class ShokuTrainer(DetectionTrainer):
     Usage (via main.py):
         python src/shoku/main.py train --epochs 100 --batch 16 --device 0
     """
+
+    def get_validator(self):
+        self.loss_names = "box_loss", "cls_loss", "dfl_loss", "weight_loss"
+        from copy import copy
+        return ShokuValidator(self.test_loader, save_dir=self.save_dir, args=copy(self.args), _callbacks=self.callbacks)
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
         gs = max(int(unwrap_model(self.model).stride.max()), 32)
@@ -109,6 +180,10 @@ class ShokuTrainer(DetectionTrainer):
         )
 
     def get_model(self, cfg: str | None = None, weights: str | None = None, verbose: bool = True):
+        if cfg and not isinstance(cfg, dict):
+            from .ultralytics.nn.tasks import yaml_model_load
+            cfg = yaml_model_load(cfg)
+            cfg["scale"] = getattr(self.args, "model_scale", "n") or "n"
         model = WeightDetectionModel(
             cfg, nc=self.data["nc"], verbose=verbose and RANK == -1
         )

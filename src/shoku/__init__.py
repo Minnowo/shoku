@@ -152,12 +152,113 @@ def run_data_test(batch_size: int = 4, workers: int = 0) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Inference
+# ---------------------------------------------------------------------------
+
+# Class names matching data.yaml
+_CLASS_NAMES = [
+    "salmon", "peanut butter", "banana", "milk", "apple",
+    "blackberries", "kiwi", "chicken", "rice", "broccoli", "onion", "egg",
+]
+
+
+def run_infer(
+    checkpoint: str,
+    image_path: str,
+    conf_thresh: float = 0.25,
+    imgsz: int = 640,
+    device_str: str = "cpu",
+    save: str | None = None,
+) -> None:
+    import cv2
+    import numpy as np
+    from .ultralytics.nn.tasks import load_checkpoint
+    from .ultralytics.data.augment import LetterBox
+
+    device = torch.device(device_str if device_str == "cpu" else f"cuda:{device_str}")
+
+    # Load model
+    print(f"Loading checkpoint: {checkpoint}")
+    model, _ = load_checkpoint(checkpoint, device=device, fuse=True)
+    model.eval()
+    print(f"Model loaded ({sum(p.numel() for p in model.parameters()):,} params)\n")
+
+    # Load and preprocess image
+    img_bgr = cv2.imread(image_path)
+    if img_bgr is None:
+        raise FileNotFoundError(f"Could not read image: {image_path}")
+    orig_h, orig_w = img_bgr.shape[:2]
+
+    lb = LetterBox(new_shape=(imgsz, imgsz), auto=False)
+    img_lb = lb(image=img_bgr)               # still BGR, uint8, (imgsz, imgsz, 3)
+    lb_h, lb_w = img_lb.shape[:2]
+
+    img_rgb = img_lb[:, :, ::-1].copy()      # BGR → RGB
+    tensor = torch.from_numpy(img_rgb).permute(2, 0, 1).float() / 255.0
+    tensor = tensor.unsqueeze(0).to(device)  # (1, 3, H, W)
+
+    # Run model
+    with torch.no_grad():
+        out, _ = model(tensor)               # (1, max_det, 7)
+
+    dets = out[0]  # (max_det, 7): x1 y1 x2 y2 conf cls weight
+
+    # Filter by confidence
+    mask = dets[:, 4] >= conf_thresh
+    dets = dets[mask]
+
+    if len(dets) == 0:
+        print(f"No detections above conf={conf_thresh}")
+        return
+
+    # Scale boxes from letterboxed space back to original image size
+    # LetterBox pads symmetrically; recover the scale and padding offsets
+    scale = min(lb_w / orig_w, lb_h / orig_h)
+    pad_x = (lb_w - orig_w * scale) / 2
+    pad_y = (lb_h - orig_h * scale) / 2
+
+    boxes  = dets[:, :4].cpu().numpy()
+    confs  = dets[:, 4].cpu().numpy()
+    cls_ids = dets[:, 5].cpu().numpy().astype(int)
+    weights = dets[:, 6].cpu().numpy()
+
+    boxes[:, [0, 2]] = (boxes[:, [0, 2]] - pad_x) / scale
+    boxes[:, [1, 3]] = (boxes[:, [1, 3]] - pad_y) / scale
+    boxes = boxes.clip(0)
+    boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, orig_w)
+    boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, orig_h)
+
+    # Print results
+    print(f"{'#':<4} {'class':<16} {'conf':>6} {'weight_g':>10}  box (x1 y1 x2 y2)")
+    print("-" * 70)
+    for i, (box, conf, cls_id, wg) in enumerate(zip(boxes, confs, cls_ids, weights)):
+        name = _CLASS_NAMES[cls_id] if cls_id < len(_CLASS_NAMES) else str(cls_id)
+        x1, y1, x2, y2 = box.round().astype(int)
+        print(f"{i:<4} {name:<16} {conf:>6.3f} {wg:>9.1f}g  [{x1} {y1} {x2} {y2}]")
+
+    # Optionally save annotated image
+    if save:
+        ann = img_bgr.copy()
+        for box, conf, cls_id, wg in zip(boxes, confs, cls_ids, weights):
+            x1, y1, x2, y2 = box.round().astype(int)
+            name = _CLASS_NAMES[cls_id] if cls_id < len(_CLASS_NAMES) else str(cls_id)
+            cv2.rectangle(ann, (x1, y1), (x2, y2), (0, 200, 0), 2)
+            label = f"{name} {conf:.2f} {wg:.0f}g"
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+            cv2.rectangle(ann, (x1, y1 - th - 6), (x1 + tw + 2, y1), (0, 200, 0), -1)
+            cv2.putText(ann, label, (x1 + 1, y1 - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
+        cv2.imwrite(save, ann)
+        print(f"\nAnnotated image saved to: {save}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def main(args: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Shoku — run diagnostics or start training",
+        description="Shoku — run diagnostics, training, or inference",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
@@ -166,12 +267,14 @@ def main(args: list[str]) -> int:
             "  python src/shoku/main.py data                     # dataloader only\n"
             "  python src/shoku/main.py train --epochs 3 --batch 4 --device cpu\n"
             "  python src/shoku/main.py train --epochs 100 --device 0\n"
+            "  python src/shoku/main.py infer --checkpoint runs/shoku/train/weights/best.pt --image food.jpg\n"
+            "  python src/shoku/main.py infer --checkpoint best.pt --image food.jpg --save out.jpg\n"
         ),
     )
     parser.add_argument(
         "cmd",
         nargs="?",
-        choices=["smoke", "data", "all", "train"],
+        choices=["smoke", "data", "all", "train", "infer"],
         default="all",
         help="Command to run (default: all)",
     )
@@ -185,8 +288,16 @@ def main(args: list[str]) -> int:
     parser.add_argument("--pretrained",  type=str,   default=None)
     parser.add_argument("--resume",      type=str,   default=None)
     parser.add_argument("--weight-loss", type=float, default=1.0)
+    parser.add_argument("--scale",       type=str,   default="n",
+                        choices=["n", "s", "m", "l", "x"],
+                        help="Model scale: n=nano s=small m=medium l=large x=xlarge (default: n)")
     parser.add_argument("--project",     type=str,   default="runs/shoku")
     parser.add_argument("--name",        type=str,   default="train")
+    # Inference options (only used when cmd=infer)
+    parser.add_argument("--checkpoint", type=str,   default=None, help="Path to .pt checkpoint")
+    parser.add_argument("--image",      type=str,   default=None, help="Path to input image")
+    parser.add_argument("--conf",       type=float, default=0.25, help="Confidence threshold (default: 0.25)")
+    parser.add_argument("--save",       type=str,   default=None, help="Save annotated image to this path")
     parsed = parser.parse_args(args)
 
     if parsed.cmd == "train":
@@ -199,9 +310,25 @@ def main(args: list[str]) -> int:
             pretrained=parsed.pretrained,
             resume=parsed.resume,
             weight_loss=parsed.weight_loss,
+            model_scale=parsed.scale,
             project=parsed.project,
             name=parsed.name,
             workers=parsed.workers,
+        )
+        return 0
+
+    if parsed.cmd == "infer":
+        if not parsed.checkpoint:
+            parser.error("--checkpoint is required for infer")
+        if not parsed.image:
+            parser.error("--image is required for infer")
+        run_infer(
+            checkpoint=parsed.checkpoint,
+            image_path=parsed.image,
+            conf_thresh=parsed.conf,
+            imgsz=parsed.imgsz,
+            device_str=parsed.device,
+            save=parsed.save,
         )
         return 0
 

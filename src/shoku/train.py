@@ -40,11 +40,13 @@ def train(
     pretrained: str | None = None,
     resume: str | None = None,
     weight_loss: float = 1.0,
+    model_scale: str = "n",
     project: str = "runs/shoku",
     name: str = "train",
     workers: int = 8,
 ):
     overrides = {
+        "model_scale": model_scale,
         "model":       str(MODEL_YAML),
         "data":        str(DATA_YAML),
         "epochs":      epochs,
@@ -110,6 +112,9 @@ def main():
                         help="Resume training from this checkpoint (.pt file)")
     parser.add_argument("--weight-loss", type=float, default=1.0,
                         help="Gain applied to the Huber weight regression loss")
+    parser.add_argument("--scale",       type=str,   default="n",
+                        choices=["n", "s", "m", "l", "x"],
+                        help="Model scale: n=nano s=small m=medium l=large x=xlarge (default: n)")
     parser.add_argument("--workers",     type=int,   default=8)
     parser.add_argument("--project",     type=str,   default="runs/shoku")
     parser.add_argument("--name",        type=str,   default="train")
@@ -123,6 +128,7 @@ def main():
         pretrained=args.pretrained,
         resume=args.resume,
         weight_loss=args.weight_loss,
+        model_scale=args.scale,
         project=args.project,
         name=args.name,
         workers=args.workers,

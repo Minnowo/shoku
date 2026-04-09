@@ -103,6 +103,7 @@ box: 7.5 # (float) box loss gain
 cls: 0.5 # (float) classification loss gain
 dfl: 1.5 # (float) distribution focal loss gain
 weight_loss: 1.0 # (float) Shoku weight regression loss gain (Huber)
+model_scale: n   # (str)   Shoku model scale: n=nano s=small m=medium l=large x=xlarge
 pose: 12.0 # (float) pose loss gain (pose tasks)
 kobj: 1.0 # (float) keypoint objectness loss gain (pose tasks)
 rle: 1.0 # (float) rle loss gain (pose tasks)
